@@ -27,7 +27,7 @@ from pathlib import Path
 
 from aai_client import AssemblyAIClient
 from chunker import Chunker
-from config import INPUT_COST_PER_M, OUTPUT_COST_PER_M
+from config import INPUT_COST_PER_M, MAX_CONCURRENT_INPUTS, OUTPUT_COST_PER_M
 from progress import ProgressLogger
 from reassembler import Reassembler
 from speaker_unifier import SpeakerUnifier
@@ -147,6 +147,15 @@ async def main() -> int:
         "inputs", nargs="+",
         help="local audio file paths and/or HTTP(S) URLs (any mix)",
     )
+    parser.add_argument(
+        "--max-concurrent", type=int, default=MAX_CONCURRENT_INPUTS,
+        help=(
+            f"max audio inputs processed concurrently (default: {MAX_CONCURRENT_INPUTS}). "
+            "Each input runs its N chunks in parallel internally, so total concurrent "
+            "transcribes = max_concurrent * N_CHUNKS. Tune to your hardware: higher "
+            "values use more memory and CPU, lower values queue inputs."
+        ),
+    )
     args = parser.parse_args()
 
     api_key = os.environ.get("ASSEMBLYAI_API_KEY", "").strip()
@@ -157,13 +166,23 @@ async def main() -> int:
         sys.stderr.write("You can get an API key from https://www.assemblyai.com/dashboard/api-keys\n")
         return 1
 
+    if args.max_concurrent < 1:
+        sys.stderr.write("ERROR: --max-concurrent must be >= 1\n")
+        return 1
+
     chunker = Chunker()
     unifier = SpeakerUnifier()
     reassembler = Reassembler()
+    sem = asyncio.Semaphore(args.max_concurrent)
 
     async with AssemblyAIClient(api_key) as client:
+
+        async def _run_one(audio_input: str):
+            async with sem:
+                return await process_input(client, chunker, unifier, reassembler, audio_input)
+
         results = await asyncio.gather(
-            *(process_input(client, chunker, unifier, reassembler, x) for x in args.inputs),
+            *(_run_one(x) for x in args.inputs),
             return_exceptions=True,
         )
 

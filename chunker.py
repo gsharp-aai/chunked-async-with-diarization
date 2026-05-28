@@ -11,7 +11,13 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from config import N_CHUNKS, OVERLAP_S, SILENCE_MIN_DUR_S, SILENCE_NOISE_DB
+from config import (
+    N_CHUNKS,
+    OVERLAP_S,
+    SILENCE_MIN_DUR_S,
+    SILENCE_NOISE_DB,
+    SILENCE_WINDOW_S,
+)
 
 
 @dataclass
@@ -51,10 +57,20 @@ class Chunker:
         return float(out.strip())
 
     @staticmethod
-    def _detect_silences(path: Path) -> list[tuple[float, float]]:
-        """Return list of (start_s, end_s) silence ranges via ffmpeg silencedetect."""
+    def _detect_silences_in_window(path: Path, window_start_s: float,
+                                   window_dur_s: float) -> list[tuple[float, float]]:
+        """Run silencedetect on a short slice of `path`, return absolute (start_s, end_s) ranges.
+
+        Much faster than scanning the whole file: for a 4-hour audio file with two cut
+        candidates we read ~60 seconds of audio total instead of the full 4 hours.
+        """
+        # `-ss` BEFORE `-i` is fast (input-side seek) — fine here because we only need
+        # approximate silence positions, not frame-accurate boundaries.
         proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+            ["ffmpeg", "-hide_banner", "-nostats",
+             "-ss", f"{window_start_s:.3f}",
+             "-t", f"{window_dur_s:.3f}",
+             "-i", str(path),
              "-af", f"silencedetect=n={SILENCE_NOISE_DB}:d={SILENCE_MIN_DUR_S}",
              "-f", "null", "-"],
             capture_output=True, text=True, check=False,
@@ -63,15 +79,25 @@ class Chunker:
         for line in proc.stderr.splitlines():
             m = _SIL_END_RE.search(line)
             if m:
-                end_s = float(m.group(1))
+                # silencedetect reports times relative to the window start because of -ss
+                # before -i; shift back to absolute file time.
+                rel_end_s = float(m.group(1))
                 dur = float(m.group(2))
-                silences.append((end_s - dur, end_s))
+                abs_end_s = rel_end_s + window_start_s
+                silences.append((abs_end_s - dur, abs_end_s))
         return silences
 
-    @staticmethod
-    def _pick_cut_near(target_s: float, silences: list[tuple[float, float]],
+    def _pick_cut_near(self, path: Path, target_s: float, duration: float,
+                       window_s: float = SILENCE_WINDOW_S,
                        tolerance_s: float = 30.0) -> float:
-        """Pick the silence center closest to target_s within tolerance."""
+        """Pick a silence center close to target_s by scanning a window around target_s.
+
+        Falls back to the exact target if no silence is found within `tolerance_s`.
+        """
+        window_start = max(0.0, target_s - window_s / 2.0)
+        window_dur = min(window_s, duration - window_start)
+        silences = self._detect_silences_in_window(path, window_start, window_dur)
+
         best, best_dist = target_s, float("inf")
         for s, e in silences:
             center = (s + e) / 2.0
@@ -84,9 +110,10 @@ class Chunker:
     def chunk(self, input_path: Path, out_dir: Path) -> list[ChunkInfo]:
         """Split input_path into self.n_chunks pieces written under out_dir."""
         duration = self._probe_duration_s(input_path)
-        silences = self._detect_silences(input_path)
         targets = [duration * i / self.n_chunks for i in range(1, self.n_chunks)]
-        cuts = [self._pick_cut_near(t, silences) for t in targets]
+        # Per target, scan only a narrow window for silences — orders of magnitude faster
+        # than running silencedetect over the whole file on multi-hour audio.
+        cuts = [self._pick_cut_near(input_path, t, duration) for t in targets]
 
         half = self.overlap_s / 2.0
         out_dir.mkdir(parents=True, exist_ok=True)

@@ -43,9 +43,12 @@ python main.py audio.mp3
 python main.py session1.mp3 session2.wav
 python main.py https://example.com/recording.mp3
 python main.py local.wav https://example.com/another.mp3   # mix freely
+
+# control how many inputs run end-to-end in parallel (default: 250):
+python main.py --max-concurrent 32 *.mp3
 ```
 
-Inputs may be local file paths or HTTP(S) URLs in any combination. Each input is processed concurrently. The script writes `<basename>_reassembled.json` to the current directory per input.
+Inputs may be local file paths or HTTP(S) URLs in any combination. Each input is processed as its own independent pipeline; the script never combines audio from different inputs into one transcript. Multiple inputs run concurrently up to `--max-concurrent`. The script writes `<basename>_reassembled.json` to the current directory per input.
 
 ## Output
 
@@ -80,11 +83,15 @@ All knobs live as CAPITAL constants in [`config.py`](config.py):
 |---|---|---|
 | `N_CHUNKS` | `3` | Number of chunks per audio file |
 | `OVERLAP_S` | `5.0` | Seconds of overlap between adjacent chunks |
+| `SILENCE_WINDOW_S` | `30.0` | Width of the ffmpeg silence-detect scan window around each cut point |
 | `SPEECH_MODEL` | `"universal-2"` | AAI speech model — set to `"universal-3-pro"` to use Universal-3 Pro instead |
 | `LLM_MODEL` | `"gemini-2.5-flash-lite"` | LLMGW model used for unification |
 | `ROLE_VOCAB` | `["Therapist", "Client 1", "Client 2", "Client 3"]` | Roles the LLM assigns to speakers |
 | `LLM_SYSTEM_PROMPT` | (see file) | System message |
 | `LLM_USER_PROMPT_TEMPLATE` | (see file) | User prompt template |
+| `MAX_CONCURRENT_INPUTS` | `250` | Max audio inputs processed concurrently (also `--max-concurrent` flag) |
+| `HTTP_MAX_RETRIES` | `3` | Retry attempts for transient (5xx/429) HTTP failures |
+| `HTTP_MAX_CONNECTIONS` | `1500` | httpx connection pool size |
 
 ### Adapting to other domains
 
@@ -97,6 +104,17 @@ The default prompt is written for a session where one speaker leads (a "session 
 The first entry is treated as the unique session-leader role; the prompt template references `{anchor_role}` when describing it. The remaining entries are filled in encounter order. No prompt changes are required for most cases — just swap the vocabulary.
 
 If your audio doesn't have one obvious leader (e.g. a panel discussion among equals), edit `LLM_USER_PROMPT_TEMPLATE` to remove the anchor-role language.
+
+## Production deployment
+
+A few notes on running this at sustained high throughput:
+
+- **Pre-signed URLs are strongly recommended** at any scale. If your audio already lives on cloud storage, pass URLs instead of local file paths — the script downloads once for chunking, then uploads the chunks. Uploading source files directly through this script is supported as a fallback but adds significant per-file wall-clock time.
+- **`--max-concurrent` is the main knob.** Default is `250`, comfortably handling the ~70 files/minute peak with pre-signed URL inputs on a 16-core, 32 GB host. Lower it on smaller machines (rough rule: `RAM_GB * 8`). If you push high concurrency with **local-file** inputs, expect upload time to dominate.
+- **ffmpeg silence detection only scans a 30s window** around each candidate cut point, not the whole file — chunking a 4-hour file does ~2s of CPU work instead of ~40s.
+- **Transient errors retry automatically.** Uploads, transcribe POSTs, polling GETs, and the LLMGW call all retry up to 3 times with jittered exponential backoff on 5xx / 429 / connection errors.
+- **httpx connection pool is sized for `MAX_CONCURRENT_INPUTS`.** Each in-flight input holds ~3 long-lived polling connections. If you raise `MAX_CONCURRENT_INPUTS` significantly, also raise `HTTP_MAX_CONNECTIONS` proportionally.
+- **Each input uses its own temp directory** for chunks, cleaned up automatically on completion. Disk usage scales linearly with `MAX_CONCURRENT_INPUTS * audio_size / N_CHUNKS`.
 
 ## File structure
 

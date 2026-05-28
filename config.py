@@ -11,6 +11,10 @@ N_CHUNKS = 3                       # how many chunks to split each audio into
 OVERLAP_S = 5.0                    # seconds of overlap between adjacent chunks
 SILENCE_NOISE_DB = "-25dB"         # ffmpeg silencedetect noise threshold
 SILENCE_MIN_DUR_S = 0.5            # ffmpeg silencedetect minimum silence duration
+# Instead of running silencedetect over the entire file (slow for multi-hour audio), only
+# scan a window of this width centered on each candidate cut point. Long enough to almost
+# always contain a usable silence, short enough to keep CPU work bounded.
+SILENCE_WINDOW_S = 30.0
 
 
 # ─── AssemblyAI transcription ──────────────────────────────────────────────────────────
@@ -18,6 +22,37 @@ SILENCE_MIN_DUR_S = 0.5            # ffmpeg silencedetect minimum silence durati
 AAI_BASE = "https://api.assemblyai.com"
 SPEECH_MODEL = "universal-2"       # universal-2 or universal-3-pro
 POLL_INTERVAL_S = 1.0              # how often to poll transcript status
+
+# Retry/backoff for transient upload + transcribe failures (5xx, 429).
+HTTP_MAX_RETRIES = 3
+HTTP_BACKOFF_BASE_S = 2.0          # delay = HTTP_BACKOFF_BASE_S * (2 ** attempt) + jitter
+
+
+# ─── Batch concurrency ─────────────────────────────────────────────────────────────────
+
+# Max audio inputs processed concurrently. Each input runs its own N chunks in parallel
+# internally, so total concurrent transcribes ≈ MAX_CONCURRENT_INPUTS * N_CHUNKS.
+#
+# Default is sized for high-throughput production use (e.g. ~70 recordings/minute with
+# mostly ~1-hour audio and occasional ~4-hour outliers) when inputs are pre-signed URLs
+# (no per-file upload step). With windowed ffmpeg silence-detection (built in) the
+# per-input resource footprint is small enough that 250 in-flight is comfortable on a
+# 16-core, 32 GB host. Override via --max-concurrent on the CLI.
+MAX_CONCURRENT_INPUTS = 250
+
+# httpx connection pool. Sized so the pool is never the bottleneck at the default
+# MAX_CONCURRENT_INPUTS level: each in-flight input holds ~3 long-lived polling GETs plus
+# transient connections, so we provision well above MAX_CONCURRENT_INPUTS * 4.
+HTTP_MAX_CONNECTIONS = 1500
+HTTP_MAX_KEEPALIVE_CONNECTIONS = 300
+
+# Cap on concurrent chunk uploads. Only applies to the local-file path (pre-signed URL
+# inputs skip upload entirely). Each upload reads the full chunk file into memory before
+# POSTing — capping concurrent uploads bounds peak RAM. With a worst-case 150 MB chunk
+# (4-hour wav), 32 concurrent uploads = ~5 GB peak RAM, safe on any modern machine. Lower
+# this on very small machines or when handling large WAV files; raise it if you have
+# plenty of RAM and want to push more parallel uploads on a fast uplink.
+MAX_CONCURRENT_UPLOADS = 32
 
 
 # ─── LLM Gateway speaker unification ───────────────────────────────────────────────────
